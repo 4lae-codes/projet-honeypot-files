@@ -35,9 +35,16 @@ Le service est deduit du dst_port (21=ftp, 80=http, 443=https, 3306=mysql, 445=s
 
 import argparse
 import csv
+import hashlib
 import json
 import sys
 from pathlib import Path
+
+
+# Caracteres qui declenchent une interpretation de formule dans Excel/LibreOffice
+# si places en debut de cellule (CSV/Excel injection). On neutralise en
+# prefixant la valeur d'une apostrophe, convention standard (OWASP).
+CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@")
 
 
 COWRIE_PORT_SERVICE_MAP = {
@@ -173,19 +180,59 @@ def parse_opencanary(file_path: Path):
     return records
 
 
+def neutralize_csv_value(value):
+    """Neutralise une valeur pour l'export CSV si elle commence par un
+    caractere pouvant etre interprete comme une formule par un tableur
+    (=, +, -, @). Les logs du honeypot contiennent du texte controle par
+    un attaquant (mots de passe, commandes) : on ne lui fait pas confiance."""
+    if isinstance(value, str) and value.startswith(CSV_FORMULA_TRIGGERS):
+        return "'" + value
+    return value
+
+
 def write_csv(records, output_path: Path):
     fieldnames = ["timestamp", "ip_source", "service", "user", "password", "commande"]
     with output_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(records)
-    print(f"[OK] CSV ecrit : {output_path} ({len(records)} lignes)")
+        for r in records:
+            safe_row = {k: neutralize_csv_value(v) for k, v in r.items()}
+            writer.writerow(safe_row)
+    print(f"[OK] CSV ecrit : {output_path} ({len(records)} lignes, champs a risque neutralises)")
 
 
 def write_json(records, output_path: Path):
     with output_path.open("w", encoding="utf-8") as f:
         json.dump(records, f, ensure_ascii=False, indent=2)
     print(f"[OK] JSON ecrit : {output_path} ({len(records)} lignes)")
+
+
+def sha256_of_file(file_path: Path) -> str:
+    """Calcule l'empreinte SHA-256 d'un fichier, par blocs (ne charge pas
+    tout le fichier en memoire)."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_sidecar_sha256(file_path: Path) -> str:
+    """Calcule l'empreinte d'un fichier d'entree et ecrit un fichier
+    .sha256 a cote (format compatible `sha256sum -c`)."""
+    digest = sha256_of_file(file_path)
+    sidecar = file_path.with_name(file_path.name + ".sha256")
+    sidecar.write_text(f"{digest}  {file_path.name}\n", encoding="utf-8")
+    return digest
+
+
+def write_manifest(manifest_path: Path, entries):
+    """Ecrit un manifeste d'integrite regroupant les empreintes de toutes
+    les copies brutes traitees et des fichiers normalises produits."""
+    with manifest_path.open("w", encoding="utf-8") as f:
+        for digest, name in entries:
+            f.write(f"{digest}  {name}\n")
+    print(f"[OK] Manifeste d'integrite ecrit : {manifest_path}")
 
 
 def main():
@@ -198,6 +245,11 @@ def main():
                          help="Chemin vers un fichier opencanary.log (repetable)")
     parser.add_argument("--csv", type=Path, help="Chemin de sortie CSV")
     parser.add_argument("--json", type=Path, help="Chemin de sortie JSON")
+    parser.add_argument("--manifest", type=Path, default=None,
+                         help="Chemin du manifeste SHA-256 (par defaut : integrity_manifest.sha256 "
+                              "a cote de la premiere sortie demandee)")
+    parser.add_argument("--no-sidecar-hash", action="store_true",
+                         help="Ne pas ecrire de fichier .sha256 individuel a cote de chaque log brut")
     args = parser.parse_args()
 
     if not args.cowrie and not args.opencanary:
@@ -210,13 +262,20 @@ def main():
 
     records = []
     seen = set()  # pour dedupliquer si le fichier courant (cowrie.json) chevauche une rotation
+    manifest_entries = []  # (sha256, nom_fichier) pour le manifeste d'integrite final
 
     for cowrie_path in args.cowrie:
         if not cowrie_path.exists():
             print(f"[ERREUR] Fichier introuvable : {cowrie_path}", file=sys.stderr)
             sys.exit(1)
+        # Integrite : empreinte de la copie brute AVANT tout traitement, pour
+        # pouvoir prouver ulterieurement qu'elle n'a pas ete modifiee.
+        digest = sha256_of_file(cowrie_path)
+        manifest_entries.append((digest, str(cowrie_path)))
+        if not args.no_sidecar_hash:
+            write_sidecar_sha256(cowrie_path)
         cowrie_records = parse_cowrie(cowrie_path)
-        print(f"[INFO] {len(cowrie_records)} enregistrements extraits de {cowrie_path}")
+        print(f"[INFO] {len(cowrie_records)} enregistrements extraits de {cowrie_path} (sha256 {digest[:12]}...)")
         for r in cowrie_records:
             key = (r["timestamp"], r["ip_source"], r["service"], r["user"], r["password"], r["commande"])
             if key not in seen:
@@ -227,8 +286,12 @@ def main():
         if not oc_path.exists():
             print(f"[ERREUR] Fichier introuvable : {oc_path}", file=sys.stderr)
             sys.exit(1)
+        digest = sha256_of_file(oc_path)
+        manifest_entries.append((digest, str(oc_path)))
+        if not args.no_sidecar_hash:
+            write_sidecar_sha256(oc_path)
         oc_records = parse_opencanary(oc_path)
-        print(f"[INFO] {len(oc_records)} enregistrements extraits de {oc_path}")
+        print(f"[INFO] {len(oc_records)} enregistrements extraits de {oc_path} (sha256 {digest[:12]}...)")
         for r in oc_records:
             key = (r["timestamp"], r["ip_source"], r["service"], r["user"], r["password"], r["commande"])
             if key not in seen:
@@ -243,9 +306,18 @@ def main():
 
     if args.csv:
         write_csv(records, args.csv)
+        manifest_entries.append((sha256_of_file(args.csv), str(args.csv)))
     if args.json:
         write_json(records, args.json)
+        manifest_entries.append((sha256_of_file(args.json), str(args.json)))
+
+    manifest_path = args.manifest
+    if manifest_path is None:
+        target_dir = (args.csv or args.json).parent if (args.csv or args.json) else Path(".")
+        manifest_path = target_dir / "integrity_manifest.sha256"
+    write_manifest(manifest_path, manifest_entries)
 
 
 if __name__ == "__main__":
     main()
+
