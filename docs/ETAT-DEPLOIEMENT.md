@@ -1,6 +1,6 @@
 # État du déploiement (Alae)
 
-Mis à jour : 2026-11-28 | IP de la VM honeypot : **172.20.10.4** (hotspot iPhone : l'IP peut changer, voir CHANGELOG)
+Mis à jour : 2026-11-29 | IP de la VM honeypot : **172.20.10.4** (hotspot iPhone : l'IP peut changer, voir CHANGELOG)
 
 | Machine | IP |
 |---|---|
